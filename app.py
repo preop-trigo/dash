@@ -1010,6 +1010,14 @@ def limpar_farol(valor):
     return "" if txt.startswith("#") or txt.lower() == "nan" else txt
 
 
+def coluna_comite(df: pd.DataFrame):
+    """Coluna "⚠️ COMITÊ" da aba Geral (coluna W). Procura pelo título; se não achar, usa a posição W."""
+    for c in df.columns:
+        if "COMITE" in normalizar_texto(c):
+            return c
+    return df.columns[22] if len(df.columns) > 22 else None
+
+
 def blocos_por_marca(df: pd.DataFrame):
     """Divide o DataFrame por marca, na ordem do painel (marcas extras ao final)."""
     chaves = df["Marca"].map(chave_marca)
@@ -1051,12 +1059,13 @@ def titulo_bloco(texto, qtd, cor=DARK, tamanho=17):
             f"{html.escape(texto)} <span style='font-size:13px;color:#777;font-weight:600;'>· {qtd}</span></div>")
 
 
-def html_agenda(sub: pd.DataFrame, hoje: pd.Timestamp, mostrar_tipo: bool = False) -> str:
+def html_agenda(sub: pd.DataFrame, hoje: pd.Timestamp, mostrar_tipo: bool = False, extra_col=None, extra_titulo: str = "") -> str:
     """Tabela: Data prevista - Unidade - Farol - Observação."""
     cab = "".join(
         f"<th style='text-align:{al};padding:8px 10px;font-size:12px;color:#555;border-bottom:2px solid {ORANGE};"
         f"white-space:nowrap;'>{t}</th>"
         for t, al in [("Data prevista", "left"), ("Unidade", "left"), ("Farol", "center"), ("Observação", "left")]
+        + ([(extra_titulo, "left")] if extra_col else [])
     )
     linhas = ""
     for _, r in sub.iterrows():
@@ -1068,12 +1077,18 @@ def html_agenda(sub: pd.DataFrame, hoje: pd.Timestamp, mostrar_tipo: bool = Fals
         cor_data = f"color:{RED};font-weight:800;" if atrasada else (f"color:{DARK};font-weight:700;" if tem_data else "color:#999;font-weight:600;")
         farol = html.escape(limpar_farol(r.get("FAROL RISCOS")))
         obs = html.escape("" if pd.isna(r.get("Comentários")) else str(r.get("Comentários")).strip())
+        celula_extra = ""
+        if extra_col:
+            txt_extra = html.escape("" if pd.isna(r.get(extra_col)) else str(r.get(extra_col)).strip()).replace("\n", "<br>")
+            celula_extra = (f"<td style='padding:9px 10px;color:#7A1F1F;background:#FFF1F1;font-size:13px;font-weight:600;"
+                            f"line-height:1.35;min-width:260px;border-left:3px solid {RED};'>{txt_extra}</td>")
         linhas += (
             "<tr style='border-bottom:1px solid #F0F0F0;vertical-align:top;'>"
             f"<td style='padding:9px 10px;white-space:nowrap;{cor_data}'>{texto_data}</td>"
             f"<td style='padding:9px 10px;font-weight:700;color:{DARK};min-width:220px;'>{html.escape(str(r['Restaurante']))}{tipo_txt}</td>"
             f"<td style='padding:9px 10px;text-align:center;font-size:18px;'>{farol}</td>"
             f"<td style='padding:9px 10px;color:#444;font-size:13px;line-height:1.35;'>{obs}</td>"
+            f"{celula_extra}"
             "</tr>"
         )
     return (
@@ -1138,11 +1153,38 @@ with tab_agenda:
         demais = ag_base[~d_prev.between(janela_ini, janela_fim)].copy()
         na_janela["_periodo"] = na_janela["Data Prevista"].dt.to_period("M")
 
+        # Unidades com a coluna W (⚠️ COMITÊ) preenchida, de qualquer data prevista.
+        col_comite = coluna_comite(ag_base)
+        if col_comite:
+            txt_comite = ag_base[col_comite].map(lambda v: "" if pd.isna(v) else str(v).strip())
+            comite = ag_base[txt_comite.ne("") & txt_comite.str.lower().ne("nan")].copy()
+        else:
+            comite = ag_base.iloc[0:0].copy()
+
         abas_mes = st.tabs(
-            [f"{MESES_PT[p.month - 1]}/{p.year} ({int((na_janela['_periodo'] == p).sum())})" for p in meses_ag]
+            [f":red[**⚠️ COMITÊ ({len(comite)})**]"]
+            + [f"{MESES_PT[p.month - 1]}/{p.year} ({int((na_janela['_periodo'] == p).sum())})" for p in meses_ag]
             + [f"Demais unidades ({len(demais)})"]
         )
-        for periodo, aba in zip(meses_ag, abas_mes[:3]):
+
+        with abas_mes[0]:
+            st.markdown(
+                "<div class='section-note'>Unidades com a coluna <b>⚠️ COMITÊ</b> da aba Geral preenchida, "
+                "de qualquer data prevista. A pauta do comitê aparece na última coluna. "
+                "Estas unidades também aparecem nas demais abas, conforme a Data Prevista.</div>",
+                unsafe_allow_html=True,
+            )
+            if comite.empty:
+                st.info("Nenhuma unidade com a coluna ⚠️ COMITÊ preenchida nos filtros selecionados.")
+            else:
+                for tipo in tipos_ag:
+                    sub = comite[comite["Tipo Painel"] == tipo].sort_values(["Data Prevista", "Restaurante"], na_position="last")
+                    if sub.empty:
+                        continue
+                    st.markdown(titulo_bloco(tipo, len(sub), TIPO_COLORS.get(tipo, DARK)), unsafe_allow_html=True)
+                    st.markdown(html_agenda(sub, hoje_ag, extra_col=col_comite, extra_titulo="⚠️ Pauta do comitê"), unsafe_allow_html=True)
+
+        for periodo, aba in zip(meses_ag, abas_mes[1:4]):
             with aba:
                 bloco_mes = na_janela[na_janela["_periodo"] == periodo]
                 if bloco_mes.empty:
@@ -1155,7 +1197,7 @@ with tab_agenda:
                     st.markdown(titulo_bloco(tipo, len(sub), TIPO_COLORS.get(tipo, DARK)), unsafe_allow_html=True)
                     st.markdown(html_agenda(sub, hoje_ag), unsafe_allow_html=True)
 
-        with abas_mes[3]:
+        with abas_mes[4]:
             st.markdown(
                 f"<div class='section-note'>Previsão fora de {MESES_PT[meses_ag[0].month - 1]}/{meses_ag[0].year} a "
                 f"{MESES_PT[meses_ag[-1].month - 1]}/{meses_ag[-1].year} ou ainda sem data definida. "
