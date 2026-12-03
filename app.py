@@ -1498,6 +1498,176 @@ def html_agenda(sub: pd.DataFrame, hoje: pd.Timestamp, mostrar_tipo: bool = Fals
 
 
 # =========================================================
+# AGENDA - exportação completa (PDF / Excel)
+# =========================================================
+AG_SITUACOES = ["Em andamento (previstos)", "Realizados em 2026"]
+AG_FAROL_TXT = {"🔴": "Vermelho", "🟡": "Amarelo", "🟢": "Verde", "🟠": "Laranja"}
+
+
+def rotulo_marca(valor) -> str:
+    return RESUMO_ROTULOS.get(chave_marca(valor), str(valor).strip().title())
+
+
+def opcoes_marca(*dfs):
+    """Marcas presentes nas bases, na ordem do painel (extras ao final). Retorna lista de (chave, rótulo)."""
+    chaves = set()
+    for d in dfs:
+        if d is not None and not d.empty:
+            chaves |= {chave_marca(m) for m in d["Marca"].dropna()}
+    chaves.discard("")
+    ordem = [m for m in STATUS_MARCAS_ORDEM if m in chaves] + sorted(chaves - set(STATUS_MARCAS_ORDEM))
+    return [(m, RESUMO_ROTULOS.get(m, m.title())) for m in ordem]
+
+
+def montar_exportacao_agenda(previstos: pd.DataFrame, realizados: pd.DataFrame, situacoes: list, chaves_marca: list) -> pd.DataFrame:
+    """Base única (todos os meses) com Situação, Marca, Tipo, Data, Unidade, Farol, CAPEX e Observação."""
+    partes = []
+
+    def obs_de(d):
+        return d["Comentários"].map(lambda v: "" if pd.isna(v) else str(v).strip()) if "Comentários" in d else ""
+
+    if AG_SITUACOES[0] in situacoes and previstos is not None and not previstos.empty:
+        p = previstos.copy()
+        p["Data Prevista"] = pd.to_datetime(p["Data Prevista"], errors="coerce")
+        partes.append(pd.DataFrame({
+            "Situação": "Em andamento", "_marca": p["Marca"].map(chave_marca), "Marca": p["Marca"].map(rotulo_marca),
+            "Tipo": p["Tipo Painel"].astype(str), "Data": p["Data Prevista"], "Unidade": p["Restaurante"].astype(str).str.strip(),
+            "Farol": p["FAROL RISCOS"].map(limpar_farol) if "FAROL RISCOS" in p else "", "CAPEX": "", "Observação": obs_de(p),
+        }))
+    if AG_SITUACOES[1] in situacoes and realizados is not None and not realizados.empty:
+        r = realizados[realizados["Data Realizada"].notna()].copy()
+        if not r.empty:
+            partes.append(pd.DataFrame({
+                "Situação": "Realizado", "_marca": r["Marca"].map(chave_marca), "Marca": r["Marca"].map(rotulo_marca),
+                "Tipo": r["Tipo Painel"].astype(str), "Data": pd.to_datetime(r["Data Realizada"], errors="coerce"),
+                "Unidade": r["Restaurante"].astype(str).str.strip(), "Farol": "",
+                "CAPEX": r["Capex"].map(classificar_capex) if "Capex" in r else "Não entregue", "Observação": obs_de(r),
+            }))
+    if not partes:
+        return pd.DataFrame(columns=["Situação", "_marca", "Marca", "Tipo", "Data", "Unidade", "Farol", "CAPEX", "Observação"])
+    df = pd.concat(partes, ignore_index=True)
+    if chaves_marca:
+        df = df[df["_marca"].isin(chaves_marca)]
+    ordem = {m: i for i, m in enumerate(STATUS_MARCAS_ORDEM)}
+    df["_o"] = df["_marca"].map(lambda m: ordem.get(m, 99))
+    df["_s"] = df["Situação"].map({"Em andamento": 0, "Realizado": 1})
+    return df.sort_values(["_o", "Marca", "_s", "Data", "Tipo", "Unidade"], na_position="last").drop(columns=["_o", "_s"]).reset_index(drop=True)
+
+
+def excel_agenda(df: pd.DataFrame) -> bytes:
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    saida = BytesIO()
+    ex = df.drop(columns=["_marca"]).copy()
+    ex["Mês"] = ex["Data"].map(lambda d: "Sem data" if pd.isna(d) else f"{MESES_PT[d.month - 1]}/{d.year}")
+    ex["Data"] = ex["Data"].dt.strftime("%d/%m/%Y").fillna("")
+    ex["Farol"] = ex["Farol"].map(lambda f: AG_FAROL_TXT.get(f, f))
+    ex = ex[["Marca", "Situação", "Mês", "Data", "Tipo", "Unidade", "Farol", "CAPEX", "Observação"]]
+    with pd.ExcelWriter(saida, engine="openpyxl") as w:
+        ex.to_excel(w, sheet_name="Agenda", index=False)
+        ws = w.sheets["Agenda"]
+        for c in ws[1]:
+            c.font = Font(bold=True)
+            c.fill = PatternFill("solid", fgColor="FDE7D2")
+        for i, col in enumerate(ex.columns, 1):
+            largura = min(70, max(len(str(col)), *(len(str(v)) for v in ex[col])) + 2) if len(ex) else len(str(col)) + 2
+            ws.column_dimensions[get_column_letter(i)].width = largura
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+    return saida.getvalue()
+
+
+def pdf_agenda(df: pd.DataFrame, hoje: pd.Timestamp, fonte: str) -> bytes:
+    """PDF da agenda completa: uma marca por página; em andamento e realizados, agrupados por mês."""
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    laranja, escuro, cinza = colors.HexColor(ORANGE), colors.HexColor(DARK), colors.HexColor("#666666")
+    base = getSampleStyleSheet()
+    h1 = ParagraphStyle("h1", parent=base["Heading1"], textColor=escuro, fontSize=18, spaceAfter=4)
+    h2 = ParagraphStyle("h2", parent=base["Heading2"], textColor=laranja, fontSize=13, spaceBefore=10, spaceAfter=4)
+    h3 = ParagraphStyle("h3", parent=base["Heading3"], textColor=escuro, fontSize=10.5, spaceBefore=6, spaceAfter=3)
+    nota = ParagraphStyle("nota", parent=base["Normal"], textColor=cinza, fontSize=8.5, leading=11)
+    cel = ParagraphStyle("cel", parent=base["Normal"], fontSize=8, leading=10)
+    cores_farol = {"Vermelho": "#C93C3C", "Amarelo": "#B8860B", "Verde": "#2E8B57", "Laranja": "#D9730D"}
+    cores_capex = {"Entregue": "#2E8B57", "Não entregue": "#C93C3C", "Não se aplica": "#888888"}
+
+    def tabela(cab, linhas, larguras):
+        dados = [[Paragraph(f"<b>{escape(c)}</b>", cel) for c in cab]] + linhas
+        t = Table(dados, colWidths=larguras, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#FDE7D2")), ("LINEBELOW", (0, 0), (-1, 0), 1, laranja),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#FAFAFA")]),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#DDDDDD")), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]))
+        return t
+
+    def p(txt, cor=None, negrito=False):
+        txt = escape(str(txt))
+        if negrito:
+            txt = f"<b>{txt}</b>"
+        return Paragraph(f'<font color="{cor}">{txt}</font>' if cor else txt, cel)
+
+    def mes_rotulo(d):
+        return "Sem previsão definida" if pd.isna(d) else f"{MESES_PT[d.month - 1]}/{d.year}"
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=1.4 * cm, rightMargin=1.4 * cm, topMargin=1.3 * cm, bottomMargin=1.3 * cm,
+                            title="Agenda de projetos", author="Grupo Trigo - Pré-Op")
+    L = landscape(A4)[0] - 2.8 * cm
+    hist = []
+    marcas = list(dict.fromkeys(df["Marca"])) if len(df) else []
+    for n, marca in enumerate(marcas):
+        if n:
+            hist.append(PageBreak())
+        dm = df[df["Marca"] == marca]
+        hist += [Paragraph(f"Agenda de projetos - {escape(marca)}", h1),
+                 Paragraph(f"Posição em {hoje:%d/%m/%Y}. Todos os meses. Fonte: {escape(fonte)}. "
+                           "Datas em vermelho: previsão já passou e o projeto ainda não foi realizado.", nota)]
+        for situacao, titulo in [("Em andamento", "Em andamento (previstos)"), ("Realizado", "Realizados em 2026")]:
+            ds = dm[dm["Situação"] == situacao]
+            if ds.empty:
+                continue
+            hist.append(Paragraph(f"{titulo} ({len(ds)})", h2))
+            ds = ds.assign(_per=ds["Data"].dt.to_period("M"))
+            periodos = sorted(ds["_per"].dropna().unique()) + ([None] if ds["_per"].isna().any() else [])
+            for per in periodos:
+                dp = ds[ds["_per"].isna()] if per is None else ds[ds["_per"] == per]
+                nome = "Sem previsão definida" if per is None else f"{MESES_PT[per.month - 1]}/{per.year}"
+                hist.append(Paragraph(f"{nome} ({len(dp)})", h3))
+                linhas = []
+                for _, x in dp.iterrows():
+                    atrasada = situacao == "Em andamento" and pd.notna(x["Data"]) and x["Data"] < hoje
+                    data_txt = "Sem data" if pd.isna(x["Data"]) else x["Data"].strftime("%d/%m/%Y")
+                    if situacao == "Em andamento":
+                        farol = AG_FAROL_TXT.get(x["Farol"], x["Farol"])
+                        linhas.append([p(data_txt, "#C93C3C" if atrasada else None, atrasada), p(x["Unidade"], negrito=True), p(x["Tipo"]),
+                                       p(farol, cores_farol.get(farol), True), p(x["Observação"])])
+                    else:
+                        linhas.append([p(data_txt), p(x["Unidade"], negrito=True), p(x["Tipo"]),
+                                       p(x["CAPEX"], cores_capex.get(x["CAPEX"]), True), p(x["Observação"])])
+                cab = ["Data prevista" if situacao == "Em andamento" else "Data de realização", "Unidade", "Tipo",
+                       "Farol" if situacao == "Em andamento" else "CAPEX", "Observação"]
+                hist.append(tabela(cab, linhas, [L * .10, L * .27, L * .10, L * .09, L * .44]))
+
+    def rodape(canvas, d):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 7.5)
+        canvas.setFillColor(cinza)
+        canvas.drawString(1.4 * cm, 0.7 * cm, "Grupo Trigo - Pré-Op | Agenda de projetos")
+        canvas.drawRightString(landscape(A4)[0] - 1.4 * cm, 0.7 * cm, f"Página {d.page}")
+        canvas.restoreState()
+
+    doc.build(hist or [Paragraph("Sem dados para exportar com os filtros escolhidos.", base["Normal"])], onFirstPage=rodape, onLaterPages=rodape)
+    return buf.getvalue()
+
+
+# =========================================================
 # STATUS DAS UNIDADES - painel por Etapa (aba Geral, coluna Etapa)
 # =========================================================
 with tab_status:
@@ -1528,8 +1698,6 @@ with tab_status:
 # AGENDA - proximas inauguracoes, demais unidades e realizados 2026
 # =========================================================
 with tab_agenda:
-    sub_atual, sub_real = st.tabs(["Agenda atual", "Realizados em 2026"])
-
     hoje_ag = pd.Timestamp.today().normalize()
     periodo_ini = hoje_ag.to_period("M")
     meses_ag = [periodo_ini + i for i in range(3)]
@@ -1538,6 +1706,36 @@ with tab_agenda:
     ag_base = previstos_f.copy()
     ag_base["Data Prevista"] = pd.to_datetime(ag_base["Data Prevista"], errors="coerce")
     tipos_ag = tipos_disponiveis + sorted(t for t in ag_base["Tipo Painel"].unique() if t not in tipos_disponiveis)
+
+    # ---------- Exportação completa da agenda (todos os meses) ----------
+    with st.expander("📥 Exportar agenda completa (todos os meses) em PDF ou Excel"):
+        st.caption("Reúne todas as unidades, de todos os meses, e segue os filtros da barra lateral. "
+                   "Escolha abaixo as marcas e a situação (em andamento e/ou realizados em 2026).")
+        base_marcas = opcoes_marca(ag_base, real_f)
+        ex1, ex2 = st.columns(2)
+        sel_marcas_ag = ex1.multiselect("Marcas", [k for k, _ in base_marcas], default=[], placeholder="Todas as marcas",
+                                        format_func=lambda k: dict(base_marcas).get(k, k), key="ag_exp_marcas")
+        sel_sit_ag = ex2.multiselect("Situação", AG_SITUACOES, default=AG_SITUACOES, key="ag_exp_situacao")
+        if not sel_sit_ag:
+            st.info("Selecione ao menos uma situação.")
+        else:
+            exp_df = montar_exportacao_agenda(ag_base, real_f, sel_sit_ag, sel_marcas_ag)
+            n_and, n_real = int((exp_df["Situação"] == "Em andamento").sum()), int((exp_df["Situação"] == "Realizado").sum())
+            st.markdown(f"**{len(exp_df)} unidades na exportação** · {n_and} em andamento · {n_real} realizadas")
+            if exp_df.empty:
+                st.info("Nenhuma unidade com esses filtros.")
+            else:
+                nome_arq = f"Agenda_projetos_{hoje_ag:%Y%m%d}"
+                b1, b2 = st.columns(2)
+                try:
+                    b1.download_button("⬇️ Baixar PDF (1 marca por página)", data=pdf_agenda(exp_df, hoje_ag, "planilha de projetos Pré-Op"),
+                                       file_name=nome_arq + ".pdf", mime="application/pdf", use_container_width=True, key="ag_exp_pdf")
+                except ImportError:
+                    b1.error("Para exportar em PDF instale a biblioteca reportlab: pip install reportlab")
+                b2.download_button("⬇️ Baixar Excel", data=excel_agenda(exp_df), file_name=nome_arq + ".xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="ag_exp_xlsx")
+
+    sub_atual, sub_real = st.tabs(["Agenda atual", "Realizados em 2026"])
 
     # ---------- Agenda: mes vigente + 2 meses + demais unidades ----------
     with sub_atual:
@@ -1825,4 +2023,5 @@ st.caption(
     "Prazo planejado = Data Contrato − Passagem de bastão. Tempo real = Data Realizada − Passagem de bastão. "
     "Desvio = Data Realizada − Data Contrato. Idade ativa = Hoje − Data Contrato. Atualização automática a cada 1 hora."
 )
+
 
