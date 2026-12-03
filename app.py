@@ -1,4 +1,5 @@
-
+import html
+import re
 from pathlib import Path
 from io import BytesIO
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
@@ -2026,6 +2027,7 @@ st.caption(
     "Prazo planejado = Data Contrato − Passagem de bastão. Tempo real = Data Realizada − Passagem de bastão. "
     "Desvio = Data Realizada − Data Contrato. Idade ativa = Hoje − Data Contrato. Atualização automática a cada 1 hora."
 )
+
 
 
 
