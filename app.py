@@ -395,6 +395,30 @@ MD_REGRAS_MARCA = [
 ]
 
 
+# Marca mãe de cada marca digital (ordem de exibição = ordem das chaves de MD_ORDEM_MAE).
+MD_MARCA_MAE = {
+    "Giusto": "Spoleto", "Saladas do Spoleto": "Spoleto", "Risotos do Spoleto": "Spoleto",
+    "Carnes do Spoleto": "Spoleto", "Veg do Spoleto": "Spoleto", "Spoleto": "Spoleto",
+    "Gokei": "China In Box", "Gokei Pokes & Bowls": "China In Box", "Gokei Sushi": "China In Box",
+    "Chicken & Go": "China In Box", "Kohala": "China In Box", "Sushi do China in Box": "China In Box",
+    "Pokes do China in Box": "China In Box",
+    "Owan": "Gendai", "Kane Poke": "Gendai", "Kapua": "Gendai", "Executivos do Gendai": "Gendai",
+    "Pokes do Gendai": "Gendai", "Yakisobas do Gendai": "Gendai", "Gendai": "Gendai",
+    "Hoa Poke": "Gendai", "Banketto": "Gendai",
+    "2V Pokes & Onigiris": "2V", "Casa do Pão de Queijo": "Casa do Pão de Queijo",
+    "Gokoni": "Koni", "Kissô": "Koni", "Yakisobas do Koni": "Koni", "Pokes do Koni": "Koni",
+    "Onigiris do Koni": "Koni", "Koni": "Koni",
+    "Pizzaria Vizinha": "Pizzaria Spoleto",
+}
+MD_ORDEM_MAE = ["Spoleto", "China In Box", "Gendai", "Koni", "Pizzaria Spoleto", "2V", "Casa do Pão de Queijo", "Outras marcas"]
+MD_MARCAS_IGNORADAS = {"Massas na Caixinha"}   # não entram na página
+MD_COR_MAE = {"Spoleto": ORANGE, "China In Box": RED, "Gendai": TEAL, "Koni": PURPLE, "Pizzaria Spoleto": GOLD, "2V": BLUE, "Casa do Pão de Queijo": PINK, "Outras marcas": GRAY}
+
+
+def marca_mae(marca_dig) -> str:
+    return MD_MARCA_MAE.get(marca_dig, "Outras marcas")
+
+
 def marca_digital(nome) -> str:
     """Agrupa o nome da unidade/loja na marca digital (ex.: 'Carnes do Spoleto - Jabaquara' -> 'Carnes do Spoleto')."""
     if pd.isna(nome):
@@ -500,7 +524,6 @@ def carregar_marcas_digitais(fonte: str, arquivo_local: str):
         "Marca digital": total[c_nome].map(marca_digital),
         "Unidade": total[c_nome].astype(str).str.strip().replace({"nan": ""}),
         "Loja": total[c_unid].astype(str).str.strip().replace({"nan": ""}) if c_unid else "",
-        "Marca principal": total[c_prin].map(marca_principal) if c_prin else "",
         "Tipo": total[c_tipo].astype(str).str.strip().str.capitalize().replace({"Nan": ""}) if c_tipo else "",
         "Data da solicitação": total[c_sol].map(parse_data_md),
         "Fase": total[c_fase].astype(str).str.strip().replace({"nan": ""}) if c_fase else "",
@@ -508,7 +531,8 @@ def carregar_marcas_digitais(fonte: str, arquivo_local: str):
         "Card": total[c_card].astype(str).str.strip().replace({"nan": ""}) if c_card else "",
         "_status": total[c_status].map(normalizar_texto),
     })
-    t = t[t["Unidade"] != ""]
+    t = t[(t["Unidade"] != "") & ~t["Marca digital"].isin(MD_MARCAS_IGNORADAS)].copy()
+    t.insert(1, "Marca mãe", t["Marca digital"].map(marca_mae))
     pausadas = int((t["_status"] == "PAUSADA").sum())
     andamento = t[t["_status"] == "EM ANDAMENTO"].drop(columns="_status").reset_index(drop=True)
 
@@ -528,7 +552,8 @@ def carregar_marcas_digitais(fonte: str, arquivo_local: str):
         "Envio integração": lib[c_int].map(parse_data_md) if c_int else pd.NaT,
         "Data de liberação": lib[c_fim].map(parse_data_md),
     })
-    l = l[(l["Unidade"] != "") & l["Data de liberação"].notna()]
+    l = l[(l["Unidade"] != "") & l["Data de liberação"].notna() & ~l["Marca digital"].isin(MD_MARCAS_IGNORADAS)].copy()
+    l.insert(1, "Marca mãe", l["Marca digital"].map(marca_mae))
     l["Tempo (dias)"] = (l["Data de liberação"] - l["Início da implantação"]).dt.days
     l.loc[l["Tempo (dias)"] < 0, "Tempo (dias)"] = pd.NA     # datas inconsistentes não entram nos cálculos
     l["Tempo (dias)"] = pd.to_numeric(l["Tempo (dias)"], errors="coerce")
@@ -551,7 +576,7 @@ def resumo_por_marca(df: pd.DataFrame, col_valor: str) -> pd.DataFrame:
     return out.sort_values(["Quantidade", "Marca digital"], ascending=[False, True]).reset_index(drop=True)
 
 
-def grafico_barras_marca(resumo: pd.DataFrame, coluna: str, titulo: str, cor: str, sufixo: str = ""):
+def grafico_barras_marca(resumo: pd.DataFrame, coluna: str, titulo: str, cor: str, sufixo: str = "", altura_min: int = 300):
     d = resumo.dropna(subset=[coluna]).sort_values(coluna, ascending=True)
     if d.empty:
         return grafico_vazio("Sem dados para exibir")
@@ -561,11 +586,52 @@ def grafico_barras_marca(resumo: pd.DataFrame, coluna: str, titulo: str, cor: st
         hovertemplate="%{y}: %{x:,.0f}<extra></extra>",
     ))
     fig.update_layout(
-        title=dict(text=titulo, font=dict(size=15, color=DARK)), height=max(300, 26 * len(d) + 90),
+        title=dict(text=titulo, font=dict(size=15, color=DARK)), height=max(altura_min, 26 * len(d) + 90),
         margin=dict(l=10, r=40, t=50, b=20), paper_bgcolor="white", plot_bgcolor="white",
         xaxis=dict(showgrid=True, gridcolor="#F0F0F0", zeroline=False), yaxis=dict(automargin=True),
     )
     return fig
+
+
+def resumo_por_mae(df: pd.DataFrame, col_valor: str) -> pd.DataFrame:
+    """Quantidade, mediana e soma por marca mãe (mediana calculada sobre todas as unidades da marca mãe)."""
+    if df.empty:
+        return pd.DataFrame(columns=["Marca mãe", "Marcas digitais", "Quantidade", "Mediana (dias)", "Total de dias"])
+    g = df.groupby("Marca mãe")
+    out = pd.DataFrame({
+        "Marcas digitais": g["Marca digital"].nunique(),
+        "Quantidade": g.size(),
+        "Mediana (dias)": g[col_valor].median(),
+        "Total de dias": g[col_valor].sum(min_count=1),
+    }).reset_index()
+    out["_o"] = out["Marca mãe"].map(lambda m: MD_ORDEM_MAE.index(m) if m in MD_ORDEM_MAE else 99)
+    return out.sort_values("_o").drop(columns="_o").reset_index(drop=True)
+
+
+def painel_por_mae(df: pd.DataFrame, col_valor: str, chave: str, rotulo_qtd: str, rotulo_med: str, cor_qtd_fixa=None, sufixo_med: str = " d"):
+    """Um bloco por marca mãe: título com totais e, ao lado, quantidade e mediana por marca digital."""
+    r_mae = resumo_por_mae(df, col_valor).set_index("Marca mãe")
+    for mae in MD_ORDEM_MAE:
+        if mae not in r_mae.index:
+            continue
+        cor = MD_COR_MAE.get(mae, GRAY)
+        sub = df[df["Marca mãe"] == mae]
+        med = r_mae.loc[mae, "Mediana (dias)"]
+        med_txt = "—" if pd.isna(med) else f"{med:,.0f}".replace(",", ".")
+        st.markdown(
+            f"<div style='margin:14px 0 4px 0;padding:8px 14px;border-left:6px solid {cor};background:white;border-radius:10px;"
+            f"box-shadow:0 2px 8px rgba(0,0,0,.05);font-size:17px;font-weight:800;color:{DARK};'>{html.escape(mae)} "
+            f"<span style='font-size:13px;color:#666;font-weight:600;'>· {len(sub)} unidade(s) · {sub['Marca digital'].nunique()} marca(s) digital(is) · "
+            f"mediana {med_txt} dias</span></div>",
+            unsafe_allow_html=True,
+        )
+        res = resumo_por_marca(sub, col_valor)
+        g1, g2 = st.columns(2)
+        g1.plotly_chart(grafico_barras_marca(res, "Quantidade", rotulo_qtd, cor_qtd_fixa or cor, altura_min=150),
+                        use_container_width=True, key=f"{chave}_q_{mae}")
+        g2.plotly_chart(grafico_barras_marca(res, "Mediana (dias)", rotulo_med, TEAL, sufixo_med, altura_min=150),
+                        use_container_width=True, key=f"{chave}_m_{mae}")
+
 
 
 
@@ -1503,8 +1569,14 @@ with tab_md:
         md_andamento["Idade (dias)"] = pd.to_numeric(md_andamento["Idade (dias)"], errors="coerce")
         md_concl = md_concl[md_concl["Data de liberação"].dt.year == ANO].copy()
 
+        maes_md = [m for m in MD_ORDEM_MAE if m in set(md_andamento["Marca mãe"]) | set(md_concl["Marca mãe"])]
+        f1, f2 = st.columns(2)
+        sel_mae = f1.multiselect("Filtrar por marca mãe", maes_md, default=[], placeholder="Todas as marcas mãe", key="md_filtro_mae")
+        if sel_mae:
+            md_andamento = md_andamento[md_andamento["Marca mãe"].isin(sel_mae)]
+            md_concl = md_concl[md_concl["Marca mãe"].isin(sel_mae)]
         marcas_md = sorted(set(md_andamento["Marca digital"]) | set(md_concl["Marca digital"]))
-        sel_md = st.multiselect("Filtrar por marca digital", marcas_md, default=[], placeholder="Todas as marcas", key="md_filtro_marca")
+        sel_md = f2.multiselect("Filtrar por marca digital", marcas_md, default=[], placeholder="Todas as marcas digitais", key="md_filtro_marca")
         if sel_md:
             md_andamento = md_andamento[md_andamento["Marca digital"].isin(sel_md)]
             md_concl = md_concl[md_concl["Marca digital"].isin(sel_md)]
@@ -1516,7 +1588,6 @@ with tab_md:
 
         # ---------------- EM ANDAMENTO ----------------
         with sub_and:
-            res_a = resumo_por_marca(md_andamento, "Idade (dias)")
             k1, k2, k3, k4 = st.columns(4)
             k1.markdown(card_html("EM ANDAMENTO", f"{len(md_andamento)}", f"{md_andamento['Marca digital'].nunique()} marca(s) digital(is)", ORANGE), unsafe_allow_html=True)
             k2.markdown(card_html("MEDIANA DA IDADE", f"{fmt_dias(md_andamento['Idade (dias)'].median())} dias", "hoje − data da solicitação", TEAL), unsafe_allow_html=True)
@@ -1527,18 +1598,16 @@ with tab_md:
             if md_andamento.empty:
                 st.info("Nenhuma marca digital em andamento para os filtros selecionados.")
             else:
-                st.markdown(f"**Painel por marca digital — quantidade em andamento e mediana da idade**")
-                g1, g2 = st.columns(2)
-                g1.plotly_chart(grafico_barras_marca(res_a, "Quantidade", "Quantidade em andamento", ORANGE), use_container_width=True)
-                g2.plotly_chart(grafico_barras_marca(res_a, "Mediana (dias)", "Mediana da idade (dias)", TEAL, " d"), use_container_width=True)
-                painel_a = res_a[["Marca digital", "Quantidade", "Mediana (dias)"]].rename(columns={"Mediana (dias)": "Mediana da idade (dias)"})
-                st.dataframe(painel_a, use_container_width=True, hide_index=True,
+                st.markdown("**Painel por marca mãe — quantidade em andamento e mediana da idade**")
+                tab_mae_a = resumo_por_mae(md_andamento, "Idade (dias)").rename(columns={"Mediana (dias)": "Mediana da idade (dias)"}).drop(columns="Total de dias")
+                st.dataframe(tab_mae_a, use_container_width=True, hide_index=True,
                              column_config={"Mediana da idade (dias)": st.column_config.NumberColumn(format="%d")})
+                painel_por_mae(md_andamento, "Idade (dias)", "md_a", "Quantidade em andamento", "Mediana da idade (dias)")
 
                 st.markdown("**Lista de marcas digitais em andamento**")
-                lista_a = md_andamento.sort_values("Idade (dias)", ascending=False, na_position="last").copy()
+                lista_a = md_andamento.assign(_o=md_andamento["Marca mãe"].map(MD_ORDEM_MAE.index)).sort_values(["_o", "Idade (dias)"], ascending=[True, False], na_position="last").copy()
                 lista_a["Data da solicitação"] = lista_a["Data da solicitação"].dt.strftime("%d/%m/%Y").fillna("")
-                cols_a = ["Marca digital", "Unidade", "Marca principal", "Tipo", "Data da solicitação", "Idade (dias)", "Fase", "Status interno", "Card"]
+                cols_a = ["Marca mãe", "Marca digital", "Unidade", "Tipo", "Data da solicitação", "Idade (dias)", "Fase", "Status interno", "Card"]
                 st.dataframe(lista_a[cols_a], use_container_width=True, hide_index=True,
                              column_config={"Idade (dias)": st.column_config.NumberColumn(format="%d")})
                 sem_data_a = int(md_andamento["Idade (dias)"].isna().sum())
@@ -1551,7 +1620,6 @@ with tab_md:
 
         # ---------------- CONCLUÍDAS ----------------
         with sub_con:
-            res_c = resumo_por_marca(md_concl, "Tempo (dias)")
             k1, k2, k3, k4 = st.columns(4)
             k1.markdown(card_html(f"CONCLUÍDAS EM {ANO}", f"{len(md_concl)}", f"{md_concl['Marca digital'].nunique()} marca(s) digital(is)", GREEN), unsafe_allow_html=True)
             k2.markdown(card_html("MEDIANA DO TEMPO", f"{fmt_dias(md_concl['Tempo (dias)'].median())} dias", "liberação − início da implantação", TEAL), unsafe_allow_html=True)
@@ -1562,21 +1630,18 @@ with tab_md:
             if md_concl.empty:
                 st.info("Nenhuma marca digital concluída em 2026 para os filtros selecionados.")
             else:
-                st.markdown("**Painel por marca digital — concluídas em 2026, mediana e tempo total**")
-                g1, g2 = st.columns(2)
-                g1.plotly_chart(grafico_barras_marca(res_c, "Quantidade", "Quantidade concluída", GREEN), use_container_width=True)
-                g2.plotly_chart(grafico_barras_marca(res_c, "Mediana (dias)", "Mediana do tempo (dias)", TEAL, " d"), use_container_width=True)
-                painel_c = res_c[["Marca digital", "Quantidade", "Mediana (dias)", "Total de dias"]].rename(
-                    columns={"Mediana (dias)": "Mediana do tempo (dias)", "Total de dias": "Tempo total (dias)"})
-                st.dataframe(painel_c, use_container_width=True, hide_index=True,
+                st.markdown("**Painel por marca mãe — concluídas em 2026, mediana e tempo total**")
+                tab_mae_c = resumo_por_mae(md_concl, "Tempo (dias)").rename(columns={"Mediana (dias)": "Mediana do tempo (dias)", "Total de dias": "Tempo total (dias)"})
+                st.dataframe(tab_mae_c, use_container_width=True, hide_index=True,
                              column_config={"Mediana do tempo (dias)": st.column_config.NumberColumn(format="%d"),
                                             "Tempo total (dias)": st.column_config.NumberColumn(format="%d")})
+                painel_por_mae(md_concl, "Tempo (dias)", "md_c", "Quantidade concluída", "Mediana do tempo (dias)", cor_qtd_fixa=GREEN)
 
                 st.markdown(f"**Lista de marcas digitais concluídas em {ANO}**")
-                lista_c = md_concl.sort_values("Data de liberação", ascending=False).copy()
+                lista_c = md_concl.assign(_o=md_concl["Marca mãe"].map(MD_ORDEM_MAE.index)).sort_values(["_o", "Data de liberação"], ascending=[True, False]).copy()
                 for c in ["Início da implantação", "Data de liberação"]:
                     lista_c[c] = lista_c[c].dt.strftime("%d/%m/%Y").fillna("")
-                st.dataframe(lista_c[["Marca digital", "Unidade", "Início da implantação", "Data de liberação", "Tempo (dias)"]],
+                st.dataframe(lista_c[["Marca mãe", "Marca digital", "Unidade", "Início da implantação", "Data de liberação", "Tempo (dias)"]],
                              use_container_width=True, hide_index=True,
                              column_config={"Tempo (dias)": st.column_config.NumberColumn(format="%d")})
             st.caption(
@@ -1621,3 +1686,4 @@ st.caption(
     "Prazo planejado = Data Contrato − Passagem de bastão. Tempo real = Data Realizada − Passagem de bastão. "
     "Desvio = Data Realizada − Data Contrato. Idade ativa = Hoje − Data Contrato. Atualização automática a cada 1 hora."
 )
+
