@@ -708,9 +708,9 @@ def gerar_pdf_marcas_digitais(andamento: pd.DataFrame, concluidas: pd.DataFrame,
             hist.append(Paragraph(f"Nenhuma unidade concluída em {ANO}.", cel))
         else:
             r = resumo_por_marca(c, "Tempo (dias)")
-            hist += [tabela(["Marca digital", f"Concluídas em {ANO}", "Mediana do tempo (dias)", "Tempo total (dias)"],
-                            [[x["Marca digital"], x["Quantidade"], fnum(x["Mediana (dias)"]), fnum(x["Total de dias"])] for _, x in r.iterrows()],
-                            [largura * .4, largura * .2, largura * .2, largura * .2]), Spacer(1, 8)]
+            hist += [tabela(["Marca digital", f"Concluídas em {ANO}", "Mediana do tempo (dias)"],
+                            [[x["Marca digital"], x["Quantidade"], fnum(x["Mediana (dias)"])] for _, x in r.iterrows()],
+                            [largura * .5, largura * .25, largura * .25]), Spacer(1, 8)]
             lc = c.sort_values(["Marca digital", "Data de liberação"], ascending=[True, False])
             hist.append(tabela(["Marca digital", "Unidade", "Início da implantação", "Data de liberação", "Tempo (dias)"],
                                [[x["Marca digital"], x["Unidade"], fdata(x["Início da implantação"]), fdata(x["Data de liberação"]), fnum(x["Tempo (dias)"])] for _, x in lc.iterrows()],
@@ -1825,3 +1825,4 @@ st.caption(
     "Prazo planejado = Data Contrato − Passagem de bastão. Tempo real = Data Realizada − Passagem de bastão. "
     "Desvio = Data Realizada − Data Contrato. Idade ativa = Hoje − Data Contrato. Atualização automática a cada 1 hora."
 )
+
