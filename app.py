@@ -633,7 +633,8 @@ def painel_por_mae(df: pd.DataFrame, col_valor: str, chave: str, rotulo_qtd: str
                         use_container_width=True, key=f"{chave}_m_{mae}")
 
 
-def gerar_pdf_marcas_digitais(andamento: pd.DataFrame, concluidas: pd.DataFrame, maes: list, atualizado_em: pd.Timestamp, fonte: str) -> bytes:
+def gerar_pdf_marcas_digitais(andamento: pd.DataFrame, concluidas: pd.DataFrame, maes: list, atualizado_em: pd.Timestamp, fonte: str,
+                              incluir_andamento: bool = True, incluir_concluidas: bool = True) -> bytes:
     """PDF com uma seção por marca mãe: painel por marca digital + lista de lojas (em andamento e concluídas)."""
     from xml.sax.saxutils import escape
     from reportlab.lib import colors
@@ -682,9 +683,12 @@ def gerar_pdf_marcas_digitais(andamento: pd.DataFrame, concluidas: pd.DataFrame,
             Paragraph(f"Marcas digitais - {escape(mae)}", h1),
             Paragraph(f"Posição em {atualizado_em:%d/%m/%Y}. Planilha de origem atualizada todas as quintas-feiras às 18h. "
                       f"Fonte: {escape(fonte)}.", nota),
-            Paragraph(f"Em andamento ({len(a)})", h2),
         ]
-        if a.empty:
+        if incluir_andamento:
+            hist.append(Paragraph(f"Em andamento ({len(a)})", h2))
+        if not incluir_andamento:
+            pass
+        elif a.empty:
             hist.append(Paragraph("Nenhuma unidade em andamento.", cel))
         else:
             r = resumo_por_marca(a, "Idade (dias)")
@@ -696,8 +700,11 @@ def gerar_pdf_marcas_digitais(andamento: pd.DataFrame, concluidas: pd.DataFrame,
                                [[x["Marca digital"], x["Unidade"], fdata(x["Data da solicitação"]), fnum(x["Idade (dias)"]), x["Fase"]] for _, x in la.iterrows()],
                                [largura * .17, largura * .36, largura * .13, largura * .1, largura * .24]))
             hist.append(Paragraph("Idade = data de geração do PDF - data da solicitação.", nota))
-        hist.append(Paragraph(f"Concluídas em {ANO} ({len(c)})", h2))
-        if c.empty:
+        if incluir_concluidas:
+            hist.append(Paragraph(f"Concluídas em {ANO} ({len(c)})", h2))
+        if not incluir_concluidas:
+            pass
+        elif c.empty:
             hist.append(Paragraph(f"Nenhuma unidade concluída em {ANO}.", cel))
         else:
             r = resumo_por_marca(c, "Tempo (dias)")
@@ -722,14 +729,14 @@ def gerar_pdf_marcas_digitais(andamento: pd.DataFrame, concluidas: pd.DataFrame,
     return buf.getvalue()
 
 
-def zip_pdfs_por_mae(andamento, concluidas, maes, atualizado_em, fonte) -> bytes:
+def zip_pdfs_por_mae(andamento, concluidas, maes, atualizado_em, fonte, incluir_andamento=True, incluir_concluidas=True) -> bytes:
     import zipfile
     saida = BytesIO()
     with zipfile.ZipFile(saida, "w", zipfile.ZIP_DEFLATED) as z:
         for mae in maes:
             nome = re.sub(r"[^A-Za-z0-9]+", "_", normalizar_texto(mae)).strip("_").title()
             z.writestr(f"Marcas_digitais_{nome}_{atualizado_em:%Y%m%d}.pdf",
-                       gerar_pdf_marcas_digitais(andamento, concluidas, [mae], atualizado_em, fonte))
+                       gerar_pdf_marcas_digitais(andamento, concluidas, [mae], atualizado_em, fonte, incluir_andamento, incluir_concluidas))
     return saida.getvalue()
 
 
@@ -1690,17 +1697,23 @@ with tab_md:
             else:
                 st.caption("O PDF segue os filtros acima e traz, para cada marca mãe, o painel por marca digital e a lista de lojas "
                            "(em andamento e concluídas em 2026), com uma marca mãe por página para enviar a cada marca.")
-                esc_pdf = st.multiselect("Marcas mãe no PDF", maes_pdf, default=maes_pdf, key="md_pdf_maes")
-                if esc_pdf:
+                p1, p2 = st.columns(2)
+                esc_pdf = p1.multiselect("Marcas mãe no PDF", maes_pdf, default=maes_pdf, key="md_pdf_maes")
+                esc_sit = p2.multiselect("Situação no PDF", ["Em andamento", f"Concluídas em {ANO}"],
+                                         default=["Em andamento", f"Concluídas em {ANO}"], key="md_pdf_situacao")
+                inc_and, inc_con = "Em andamento" in esc_sit, f"Concluídas em {ANO}" in esc_sit
+                if esc_pdf and not esc_sit:
+                    st.info("Selecione ao menos uma situação (em andamento e/ou concluídas).")
+                elif esc_pdf:
                     try:
                         c_pdf1, c_pdf2 = st.columns(2)
                         c_pdf1.download_button(
                             "⬇️ Baixar PDF único (" + ", ".join(esc_pdf) + ")" if len(esc_pdf) <= 2 else f"⬇️ Baixar PDF único ({len(esc_pdf)} marcas mãe)",
-                            data=gerar_pdf_marcas_digitais(md_andamento, md_concl, esc_pdf, agora_md, md_fonte),
-                            file_name=f"Marcas_digitais_{agora_md:%Y%m%d}.pdf", mime="application/pdf", use_container_width=True, key="md_pdf_unico")
+                            data=gerar_pdf_marcas_digitais(md_andamento, md_concl, esc_pdf, agora_md, md_fonte, inc_and, inc_con),
+                            file_name=f"Marcas_digitais_{'_'.join(x for x, f in [('EmAndamento', inc_and), ('Concluidas', inc_con)] if f)}_{agora_md:%Y%m%d}.pdf", mime="application/pdf", use_container_width=True, key="md_pdf_unico")
                         c_pdf2.download_button(
                             f"⬇️ Baixar ZIP com 1 PDF por marca mãe ({len(esc_pdf)})",
-                            data=zip_pdfs_por_mae(md_andamento, md_concl, esc_pdf, agora_md, md_fonte),
+                            data=zip_pdfs_por_mae(md_andamento, md_concl, esc_pdf, agora_md, md_fonte, inc_and, inc_con),
                             file_name=f"Marcas_digitais_por_marca_{agora_md:%Y%m%d}.zip", mime="application/zip", use_container_width=True, key="md_pdf_zip")
                     except ImportError:
                         st.error("Para exportar em PDF instale a biblioteca reportlab: pip install reportlab")
@@ -1811,4 +1824,4 @@ st.caption(
     "Fonte padrão: SharePoint. Tipos operacionais: Inauguração, Reforma, Repasse, Mudança de Ponto, Virada Digital e Migração. "
     "Prazo planejado = Data Contrato − Passagem de bastão. Tempo real = Data Realizada − Passagem de bastão. "
     "Desvio = Data Realizada − Data Contrato. Idade ativa = Hoje − Data Contrato. Atualização automática a cada 1 hora."
-)
+
