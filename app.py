@@ -1,4 +1,5 @@
 import html
+import re
 from pathlib import Path
 from io import BytesIO
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
@@ -344,6 +345,230 @@ def carregar_dados(fonte: str, arquivo_local: str):
     return df_metas, ativos, realizados_tipos, inauguracoes_realizadas, totais_oficiais, geral_raw, previstos_todos, fonte_usada, aviso_fonte
 
 
+
+# =========================================================
+# MARCAS DIGITAIS - planilha "Relatório Status Marcas Digitais"
+# =========================================================
+# Planilha de origem atualizada toda quinta-feira, às 18h.
+SHAREPOINT_URL_MARCAS_DIGITAIS = "https://trigogrupo.sharepoint.com/:x:/s/PREOP/IQCeURDDF8RzSKiEtorOtSWpAcGFudz2eL6rm49mKnuA1s0?e=00k56Z"
+ARQUIVO_PADRAO_MD = "Relatório Status Marcas Digitai.xlsx"
+ABA_MD_TOTAL = "Total"
+ABA_MD_LIBERADAS = "UnidadesLiberadas2025_2026"
+MD_DIA_ATUALIZACAO = 3  # quinta-feira (segunda = 0)
+MD_HORA_ATUALIZACAO = 18
+
+# (padrão sobre o nome normalizado, nome da marca digital) - a primeira regra que casar vence.
+MD_REGRAS_MARCA = [
+    (r"RISOTO|SPOLERO", "Risotos do Spoleto"),
+    (r"^S?ALADAS?\b", "Saladas do Spoleto"),
+    (r"CARNES? (DO )?SPOLETO", "Carnes do Spoleto"),
+    (r"^VEG (DO )?SPOLETO", "Veg do Spoleto"),
+    (r"^GIUSTO", "Giusto"),
+    (r"^POKES? D[OE] CHINA", "Pokes do China in Box"),
+    (r"^SUSHI (DO )?(CHINA|CIB)", "Sushi do China in Box"),
+    (r"^EXECUTIVOS? (DO )?GENDAI", "Executivos do Gendai"),
+    (r"^YAKI?S+OBAS? (DO )?GENDAI", "Yakisobas do Gendai"),
+    (r"^POKES? (DO )?GENDAI", "Pokes do Gendai"),
+    (r"^POKES? (DO )?KONI", "Pokes do Koni"),
+    (r"^YAKI?S+OBAS? (DO )?KONI", "Yakisobas do Koni"),
+    (r"^ONIGIRIS? (DO )?KONI", "Onigiris do Koni"),
+    (r"^GOKEI SUSHI", "Gokei Sushi"),
+    (r"^GOKEI POKES", "Gokei Pokes & Bowls"),
+    (r"^GOKONI", "Gokoni"),
+    (r"^GOKEI", "Gokei"),
+    (r"^OWAN", "Owan"),
+    (r"^KANE POKE", "Kane Poke"),
+    (r"^HOA POKE", "Hoa Poke"),
+    (r"^KAPUA", "Kapua"),
+    (r"^KOHALA", "Kohala"),
+    (r"^BANKETTO", "Banketto"),
+    (r"^KISSO", "Kissô"),
+    (r"^CHICKEN", "Chicken & Go"),
+    (r"^PIZZARIA VIZINHA", "Pizzaria Vizinha"),
+    (r"^MASSAS NA CAIXINHA", "Massas na Caixinha"),
+    (r"^ASA ACAI", "Asa Açaí"),
+    (r"^CASA DO PAO DE QUEIJO", "Casa do Pão de Queijo"),
+    (r"^2V", "2V Pokes & Onigiris"),
+    (r"^SPOLETO", "Spoleto"),
+    (r"^KONI", "Koni"),
+    (r"^GENDAI", "Gendai"),
+]
+
+
+def marca_digital(nome) -> str:
+    """Agrupa o nome da unidade/loja na marca digital (ex.: 'Carnes do Spoleto - Jabaquara' -> 'Carnes do Spoleto')."""
+    if pd.isna(nome):
+        return "Sem marca"
+    bruto = "".join(c for c in str(nome) if c.isprintable() and c not in "\u2060\u200b\ufeff")
+    t = normalizar_texto(bruto)
+    t = re.sub(r"^[^A-Z0-9]+", "", t)
+    for padrao, rotulo in MD_REGRAS_MARCA:
+        if re.search(padrao, t):
+            return rotulo
+    primeiro = re.split(r"\s*[-–—]\s*", bruto.strip(), maxsplit=1)[0].strip()
+    return primeiro.title() if primeiro else "Sem marca"
+
+
+def marca_principal(valor) -> str:
+    t = normalizar_texto(valor)
+    if not t:
+        return ""
+    if t.startswith("SPOLETO") or t == "PIZZARIA SPOLETO":
+        return "Spoleto"
+    return {"CHINA IN BOX": "China In Box", "KONI": "Koni", "GENDAI": "Gendai", "2V": "2V",
+            "ASA": "Asa Açaí", "CASA DO PAO DE QUEIJO": "Casa do Pão de Queijo"}.get(t, str(valor).strip().title())
+
+
+def parse_data_md(valor):
+    """Datas reais do Excel, números seriais ou textos dd/mm/aaaa. Vazio/inválido -> NaT."""
+    if valor is None or (not isinstance(valor, str) and pd.isna(valor)):
+        return pd.NaT
+    if isinstance(valor, (datetime, pd.Timestamp)):
+        return pd.Timestamp(valor).normalize()
+    if isinstance(valor, (int, float)):
+        return pd.to_datetime(valor, unit="D", origin="1899-12-30", errors="coerce").normalize() if 20000 < valor < 80000 else pd.NaT
+    txt = str(valor).strip()
+    if not txt:
+        return pd.NaT
+    return pd.to_datetime(txt, dayfirst=True, errors="coerce")
+
+
+def ultima_atualizacao_md(agora: pd.Timestamp) -> pd.Timestamp:
+    """Quinta-feira às 18h mais recente (a planilha é atualizada nesse horário)."""
+    ref = agora.normalize() + pd.Timedelta(hours=MD_HORA_ATUALIZACAO)
+    dias = (agora.weekday() - MD_DIA_ATUALIZACAO) % 7
+    ref = ref - pd.Timedelta(days=dias)
+    if ref > agora:
+        ref -= pd.Timedelta(days=7)
+    return ref
+
+
+def _achar_aba(nomes, alvo):
+    chave = normalizar_texto(alvo).replace(" ", "")
+    for n in nomes:
+        if normalizar_texto(n).replace(" ", "") == chave:
+            return n
+    raise KeyError(f"Aba '{alvo}' não encontrada na planilha de marcas digitais. Abas: {', '.join(nomes)}")
+
+
+def _col(df, *, igual=None, comeca=None, exclui=()):
+    for c in df.columns:
+        n = normalizar_texto(c)
+        if igual and n == igual:
+            return c
+        if comeca and n.startswith(comeca) and not any(n.startswith(e) for e in exclui):
+            return c
+    return None
+
+
+@st.cache_data(ttl=INTERVALO_ATUALIZACAO_SEG, show_spinner=False)
+def carregar_marcas_digitais(fonte: str, arquivo_local: str):
+    """Lê as abas Total (em andamento) e UnidadesLiberadas2025_2026 (concluídas) da planilha de marcas digitais."""
+    aviso = None
+    conteudo = None
+    if fonte == "SharePoint":
+        try:
+            conteudo, usada = baixar_sharepoint(SHAREPOINT_URL_MARCAS_DIGITAIS), "SharePoint (online)"
+        except Exception as e:
+            aviso = str(e)
+    if conteudo is None:
+        caminho = Path(arquivo_local)
+        if not caminho.exists():
+            raise FileNotFoundError(aviso or f"Arquivo não encontrado: {caminho}")
+        conteudo, usada = caminho.read_bytes(), ("Arquivo local (contingência)" if fonte == "SharePoint" else "Arquivo local")
+
+    abas = pd.ExcelFile(BytesIO(conteudo), engine="openpyxl").sheet_names
+    total = pd.read_excel(BytesIO(conteudo), sheet_name=_achar_aba(abas, ABA_MD_TOTAL), engine="openpyxl")
+    lib = pd.read_excel(BytesIO(conteudo), sheet_name=_achar_aba(abas, ABA_MD_LIBERADAS), engine="openpyxl")
+    total.columns = [str(c).strip() for c in total.columns]
+    lib.columns = [str(c).strip() for c in lib.columns]
+
+    # ---------- EM ANDAMENTO (aba Total) ----------
+    c_status = _col(total, igual="STATUS TOTAL")
+    c_sol = _col(total, comeca="DATA DA SOLICITACAO")
+    c_nome = _col(total, igual="NOME DA MARCA")
+    c_unid = _col(total, igual="UNIDADE")
+    c_prin = _col(total, igual="MARCA PRINCIPAL")
+    c_tipo = _col(total, comeca="OBSERVACAO")
+    c_card = _col(total, igual="CARD")
+    c_fase = _col(total, comeca="FASE")                       # "Fase 02/12" muda a cada atualização
+    c_stint = _col(total, comeca="STATUS ", exclui=("STATUS TOTAL",))
+    if not (c_status and c_sol and c_nome):
+        raise KeyError("Aba Total sem as colunas 'STATUS TOTAL', 'Data da solicitação' ou 'Nome da Marca'.")
+
+    t = pd.DataFrame({
+        "Marca digital": total[c_nome].map(marca_digital),
+        "Unidade": total[c_nome].astype(str).str.strip().replace({"nan": ""}),
+        "Loja": total[c_unid].astype(str).str.strip().replace({"nan": ""}) if c_unid else "",
+        "Marca principal": total[c_prin].map(marca_principal) if c_prin else "",
+        "Tipo": total[c_tipo].astype(str).str.strip().str.capitalize().replace({"Nan": ""}) if c_tipo else "",
+        "Data da solicitação": total[c_sol].map(parse_data_md),
+        "Fase": total[c_fase].astype(str).str.strip().replace({"nan": ""}) if c_fase else "",
+        "Status interno": total[c_stint].astype(str).str.strip().replace({"nan": ""}) if c_stint else "",
+        "Card": total[c_card].astype(str).str.strip().replace({"nan": ""}) if c_card else "",
+        "_status": total[c_status].map(normalizar_texto),
+    })
+    t = t[t["Unidade"] != ""]
+    pausadas = int((t["_status"] == "PAUSADA").sum())
+    andamento = t[t["_status"] == "EM ANDAMENTO"].drop(columns="_status").reset_index(drop=True)
+
+    # ---------- CONCLUÍDAS (aba UnidadesLiberadas2025_2026) ----------
+    c_ini = _col(lib, comeca="DATA DE INICIO")
+    c_fim = _col(lib, comeca="DATA DE LIBERACAO")
+    c_n = _col(lib, igual="NOME IFOOD")
+    if not (c_ini and c_fim and c_n):
+        raise KeyError("Aba de liberadas sem 'Nome iFood', 'Data de início da implantação' ou 'Data de liberação'.")
+    c_gcom = _col(lib, comeca="DATA DE ENVIO PARA CRIACAO")
+    c_int = _col(lib, comeca="DATA DE ENVIO PARA INTEGRACAO")
+    l = pd.DataFrame({
+        "Marca digital": lib[c_n].map(marca_digital),
+        "Unidade": lib[c_n].astype(str).str.strip().replace({"nan": ""}),
+        "Início da implantação": lib[c_ini].map(parse_data_md),
+        "Envio criação GCOM": lib[c_gcom].map(parse_data_md) if c_gcom else pd.NaT,
+        "Envio integração": lib[c_int].map(parse_data_md) if c_int else pd.NaT,
+        "Data de liberação": lib[c_fim].map(parse_data_md),
+    })
+    l = l[(l["Unidade"] != "") & l["Data de liberação"].notna()]
+    l["Tempo (dias)"] = (l["Data de liberação"] - l["Início da implantação"]).dt.days
+    l.loc[l["Tempo (dias)"] < 0, "Tempo (dias)"] = pd.NA     # datas inconsistentes não entram nos cálculos
+    l["Tempo (dias)"] = pd.to_numeric(l["Tempo (dias)"], errors="coerce")
+    concluidas = l.reset_index(drop=True)
+
+    return andamento, concluidas, pausadas, usada, aviso
+
+
+def resumo_por_marca(df: pd.DataFrame, col_valor: str) -> pd.DataFrame:
+    """Quantidade, mediana e soma do valor (dias) por marca digital. Linhas sem valor contam na quantidade, não na mediana."""
+    if df.empty:
+        return pd.DataFrame(columns=["Marca digital", "Quantidade", "Mediana (dias)", "Total de dias", "Com data"])
+    g = df.groupby("Marca digital")
+    out = pd.DataFrame({
+        "Quantidade": g.size(),
+        "Mediana (dias)": g[col_valor].median(),
+        "Total de dias": g[col_valor].sum(min_count=1),
+        "Com data": g[col_valor].count(),
+    }).reset_index()
+    return out.sort_values(["Quantidade", "Marca digital"], ascending=[False, True]).reset_index(drop=True)
+
+
+def grafico_barras_marca(resumo: pd.DataFrame, coluna: str, titulo: str, cor: str, sufixo: str = ""):
+    d = resumo.dropna(subset=[coluna]).sort_values(coluna, ascending=True)
+    if d.empty:
+        return grafico_vazio("Sem dados para exibir")
+    fig = go.Figure(go.Bar(
+        x=d[coluna], y=d["Marca digital"], orientation="h", marker_color=cor,
+        text=[f"{v:,.0f}".replace(",", ".") + sufixo for v in d[coluna]], textposition="outside", cliponaxis=False,
+        hovertemplate="%{y}: %{x:,.0f}<extra></extra>",
+    ))
+    fig.update_layout(
+        title=dict(text=titulo, font=dict(size=15, color=DARK)), height=max(300, 26 * len(d) + 90),
+        margin=dict(l=10, r=40, t=50, b=20), paper_bgcolor="white", plot_bgcolor="white",
+        xaxis=dict(showgrid=True, gridcolor="#F0F0F0", zeroline=False), yaxis=dict(automargin=True),
+    )
+    return fig
+
+
+
 # =========================================================
 # RESUMO - Acompanhamento de Aberturas (inaugurações por marca)
 # =========================================================
@@ -634,6 +859,7 @@ with st.sidebar:
     fonte_escolhida = st.radio("Origem", ["SharePoint", "Arquivo local"], index=0)
     st.caption("SharePoint é a fonte padrão. O painel tenta atualizar a base online a cada 1 hora.")
     caminho_digitado = st.text_input("Arquivo local / contingência", value=str(caminho_default))
+    caminho_md_digitado = st.text_input("Arquivo local - Marcas digitais", value=str(Path(__file__).parent / ARQUIVO_PADRAO_MD))
     if st.button("🔄 Atualizar dados agora", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
@@ -689,8 +915,8 @@ if responsaveis and set(responsaveis_filtro) != set(responsaveis):
 # =========================================================
 # ABAS
 # =========================================================
-tab_exec, tab_oper, tab_prazos, tab_resumo, tab_status, tab_agenda, tab_detalhe = st.tabs([
-    "Visão Executiva", "Visão Operacional", "Gestão de Prazos", "Resumo", "Status das Unidades", "Agenda", "Detalhamento"
+tab_exec, tab_oper, tab_prazos, tab_resumo, tab_status, tab_agenda, tab_md, tab_detalhe = st.tabs([
+    "Visão Executiva", "Visão Operacional", "Gestão de Prazos", "Resumo", "Status das Unidades", "Agenda", "Marcas digitais", "Detalhamento"
 ])
 
 # =========================================================
@@ -1108,177 +1334,4 @@ with tab_status:
         "Parados / Não iniciados = Pausado + Aguardando início. Segue os filtros da barra lateral.</div>",
         unsafe_allow_html=True,
     )
-    tipos_painel = ["Inauguração", "Todos os tipos"] + [t for t in tipos_disponiveis if t != "Inauguração"]
-    tipo_painel = st.radio("Tipo de projeto", tipos_painel, horizontal=True, key="status_tipo_painel")
-    base_painel = previstos_f if tipo_painel == "Todos os tipos" else previstos_f[previstos_f["Tipo Painel"] == tipo_painel]
-    dados_painel, info_painel = preparar_status_unidades(base_painel, mostrar_tipo=(tipo_painel == "Todos os tipos"))
-    titulo_painel = "PROJETOS EM ANDAMENTO" if tipo_painel == "Todos os tipos" else f"{tipo_painel.upper()}: EM ANDAMENTO"
-    st.markdown(html_status_painel(dados_painel, titulo_painel), unsafe_allow_html=True)
-    st.caption(
-        f"{len(dados_painel)} unidades classificadas de {info_painel['previstos']} projetos previstos · "
-        f"{info_painel['duplicadas']} duplicidade(s) de unidade consolidada(s) (prevalece a etapa mais avançada) · "
-        f"{len(info_painel['sem_etapa'])} sem etapa informada (não classificados)."
-    )
-    if info_painel["sem_etapa"]:
-        with st.expander("Projetos previstos sem etapa informada"):
-            for item in info_painel["sem_etapa"]:
-                st.write(f"• {item}")
-
-# =========================================================
-# AGENDA - proximas inauguracoes, demais unidades e realizados 2026
-# =========================================================
-with tab_agenda:
-    sub_atual, sub_real = st.tabs(["Agenda atual", "Realizados em 2026"])
-
-    hoje_ag = pd.Timestamp.today().normalize()
-    periodo_ini = hoje_ag.to_period("M")
-    meses_ag = [periodo_ini + i for i in range(3)]
-    janela_ini = periodo_ini.start_time
-    janela_fim = meses_ag[-1].end_time
-    ag_base = previstos_f.copy()
-    ag_base["Data Prevista"] = pd.to_datetime(ag_base["Data Prevista"], errors="coerce")
-    tipos_ag = tipos_disponiveis + sorted(t for t in ag_base["Tipo Painel"].unique() if t not in tipos_disponiveis)
-
-    # ---------- Agenda: mes vigente + 2 meses + demais unidades ----------
-    with sub_atual:
-        st.subheader("Agenda de próximas inaugurações")
-        st.markdown(
-            "<div class='section-note'>Projetos <b>previstos</b> da aba Geral, pela Data Prevista, no mês atual e nos 2 meses seguintes, "
-            "separados por tipo. A última aba reúne as demais unidades (previsão posterior, anterior ou sem data), por mês e por marca. "
-            "Datas em vermelho já passaram e o projeto ainda não foi realizado. Segue os filtros da barra lateral.</div>",
-            unsafe_allow_html=True,
-        )
-        d_prev = ag_base["Data Prevista"]
-        na_janela = ag_base[d_prev.between(janela_ini, janela_fim)].copy()
-        demais = ag_base[~d_prev.between(janela_ini, janela_fim)].copy()
-        na_janela["_periodo"] = na_janela["Data Prevista"].dt.to_period("M")
-
-        # Unidades com a coluna W (⚠️ COMITÊ) preenchida, de qualquer data prevista.
-        col_comite = coluna_comite(ag_base)
-        if col_comite:
-            txt_comite = ag_base[col_comite].map(lambda v: "" if pd.isna(v) else str(v).strip())
-            comite = ag_base[txt_comite.ne("") & txt_comite.str.lower().ne("nan")].copy()
-        else:
-            comite = ag_base.iloc[0:0].copy()
-
-        abas_mes = st.tabs(
-            [f":red[**⚠️ COMITÊ ({len(comite)})**]"]
-            + [f"{MESES_PT[p.month - 1]}/{p.year} ({int((na_janela['_periodo'] == p).sum())})" for p in meses_ag]
-            + [f"Demais unidades ({len(demais)})"]
-        )
-
-        with abas_mes[0]:
-            st.markdown(
-                "<div class='section-note'>Unidades com a coluna <b>⚠️ COMITÊ</b> da aba Geral preenchida, "
-                "de qualquer data prevista. A pauta do comitê aparece na última coluna. "
-                "Estas unidades também aparecem nas demais abas, conforme a Data Prevista.</div>",
-                unsafe_allow_html=True,
-            )
-            if comite.empty:
-                st.info("Nenhuma unidade com a coluna ⚠️ COMITÊ preenchida nos filtros selecionados.")
-            else:
-                for tipo in tipos_ag:
-                    sub = comite[comite["Tipo Painel"] == tipo].sort_values(["Data Prevista", "Restaurante"], na_position="last")
-                    if sub.empty:
-                        continue
-                    st.markdown(titulo_bloco(tipo, len(sub), TIPO_COLORS.get(tipo, DARK)), unsafe_allow_html=True)
-                    st.markdown(html_agenda(sub, hoje_ag, extra_col=col_comite, extra_titulo="⚠️ Pauta do comitê"), unsafe_allow_html=True)
-
-        for periodo, aba in zip(meses_ag, abas_mes[1:4]):
-            with aba:
-                bloco_mes = na_janela[na_janela["_periodo"] == periodo]
-                if bloco_mes.empty:
-                    st.info("Nenhum projeto previsto para este mês nos filtros selecionados.")
-                    continue
-                for tipo in tipos_ag:
-                    sub = bloco_mes[bloco_mes["Tipo Painel"] == tipo].sort_values(["Data Prevista", "Restaurante"])
-                    if sub.empty:
-                        continue
-                    st.markdown(titulo_bloco(tipo, len(sub), TIPO_COLORS.get(tipo, DARK)), unsafe_allow_html=True)
-                    st.markdown(html_agenda(sub, hoje_ag), unsafe_allow_html=True)
-
-        with abas_mes[4]:
-            st.markdown(
-                f"<div class='section-note'>Previsão fora de {MESES_PT[meses_ag[0].month - 1]}/{meses_ag[0].year} a "
-                f"{MESES_PT[meses_ag[-1].month - 1]}/{meses_ag[-1].year} ou ainda sem data definida. "
-                f"Conferência: {len(na_janela)} na agenda + {len(demais)} aqui = {len(ag_base)} projetos previstos.</div>",
-                unsafe_allow_html=True,
-            )
-            if demais.empty:
-                st.info("Nenhuma unidade fora da agenda atual nos filtros selecionados.")
-            else:
-                demais["_periodo"] = demais["Data Prevista"].dt.to_period("M")
-                periodos_demais = sorted(demais["_periodo"].dropna().unique())
-                secoes = [(f"{MESES_PT[p.month - 1]}/{p.year}", demais[demais["_periodo"] == p], p < periodo_ini) for p in periodos_demais]
-                sem_data = demais[demais["Data Prevista"].isna()]
-                if not sem_data.empty:
-                    secoes.append(("Sem previsão definida", sem_data, False))
-                for nome_secao, df_secao, anterior in secoes:
-                    cor_secao = RED if anterior else (GRAY if nome_secao.startswith("Sem") else BLUE)
-                    rotulo = nome_secao + (" · anterior ao mês atual" if anterior else "")
-                    st.markdown(titulo_bloco(rotulo, len(df_secao), cor_secao, tamanho=20), unsafe_allow_html=True)
-                    for nome_marca, df_marca in blocos_por_marca(df_secao):
-                        st.markdown(titulo_bloco(nome_marca.upper(), len(df_marca), DARK, tamanho=15), unsafe_allow_html=True)
-                        ordenado = df_marca.sort_values(["Data Prevista", "Tipo Painel", "Restaurante"], na_position="last")
-                        st.markdown(html_agenda(ordenado, hoje_ag, mostrar_tipo=True), unsafe_allow_html=True)
-
-    # ---------- Realizados em 2026: lista por mes e por marca ----------
-    with sub_real:
-        st.subheader("Projetos realizados em 2026")
-        st.markdown(
-            "<div class='section-note'>Somente projetos com Status <b>Realizado</b> e Data Realizada em 2026 (aba Geral), por mês e por marca. "
-            "CAPEX entregue = Enviado ou Em acompanhamento; não entregue = Não enviado, Não preenchido ou vazio. "
-            "Segue os filtros de marca e tipo da barra lateral.</div>",
-            unsafe_allow_html=True,
-        )
-        rl = real_f[real_f["Data Realizada"].notna()].copy()
-        if rl.empty:
-            st.info("Nenhum projeto realizado em 2026 nos filtros selecionados.")
-        else:
-            rl["Mês"] = rl["Data Realizada"].dt.month
-            rl["CAPEX"] = rl["Capex"].map(classificar_capex) if "Capex" in rl.columns else "Não entregue"
-            meses_real = sorted(rl["Mês"].unique())
-            abas_real = st.tabs([f"{MESES_PT[int(m) - 1]} ({int((rl['Mês'] == m).sum())})" for m in meses_real])
-            for m, aba in zip(meses_real, abas_real):
-                with aba:
-                    bloco_m = rl[rl["Mês"] == m]
-                    for nome_marca, df_marca in blocos_por_marca(bloco_m):
-                        st.markdown(titulo_bloco(nome_marca.upper(), len(df_marca), DARK, tamanho=16), unsafe_allow_html=True)
-                        st.markdown(html_realizados(df_marca.sort_values(["Data Realizada", "Restaurante"])), unsafe_allow_html=True)
-
-# =========================================================
-# DETALHAMENTO
-# =========================================================
-with tab_detalhe:
-    st.subheader("Projetos ativos")
-    colunas = [c for c in [
-        "Tipo Painel", "Marca", "Restaurante", "Passagem de bastão", "Data Contrato", "Data Prevista", "Prazo Planejado (dias)",
-        "Dias Consumidos", "% Prazo Consumido", "Dias até Prevista", "Responsável", "Etapa", "Grupo Status",
-        "Risco", "Comentários"
-    ] if c in ativos_f.columns]
-    detalhe = ativos_f[colunas].copy()
-    for c in ["Passagem de bastão", "Data Contrato", "Data Prevista"]:
-        if c in detalhe:
-            detalhe[c] = pd.to_datetime(detalhe[c], errors="coerce").dt.strftime("%d/%m/%Y")
-    if "% Prazo Consumido" in detalhe:
-        detalhe["% Prazo Consumido"] = detalhe["% Prazo Consumido"].map(lambda x: f"{x:.0%}" if pd.notna(x) else "")
-    st.dataframe(detalhe.sort_values(["Tipo Painel", "Marca", "Restaurante"]), use_container_width=True, hide_index=True)
-
-    st.subheader("Projetos realizados em 2026 - prazos")
-    cols_real = [c for c in [
-        "Tipo Painel", "Marca", "Restaurante", "Passagem de bastão", "Data Contrato", "Data Prevista", "Data Realizada",
-        "Prazo Planejado (dias)", "Tempo Real (dias)", "Desvio do prazo (dias)", "Responsável"
-    ] if c in real_f.columns]
-    real_ex = real_f[cols_real].copy()
-    for c in ["Passagem de bastão", "Data Contrato", "Data Prevista", "Data Realizada"]:
-        if c in real_ex:
-            real_ex[c] = real_ex[c].dt.strftime("%d/%m/%Y")
-    if "Desvio do prazo (dias)" in real_ex:
-        real_ex = real_ex.sort_values("Desvio do prazo (dias)", ascending=False)
-    st.dataframe(real_ex, use_container_width=True, hide_index=True)
-
-st.caption(
-    "Fonte padrão: SharePoint. Tipos operacionais: Inauguração, Reforma, Repasse, Mudança de Ponto, Virada Digital e Migração. "
-    "Prazo planejado = Data Contrato − Passagem de bastão. Tempo real = Data Realizada − Passagem de bastão. "
-    "Desvio = Data Realizada − Data Contrato. Idade ativa = Hoje − Data Contrato. Atualização automática a cada 1 hora."
-)
+    tipos_painel = ["Inauguração", "Todos os tipos"] + [t for t in tipos_di
