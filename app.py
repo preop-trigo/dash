@@ -633,6 +633,107 @@ def painel_por_mae(df: pd.DataFrame, col_valor: str, chave: str, rotulo_qtd: str
                         use_container_width=True, key=f"{chave}_m_{mae}")
 
 
+def gerar_pdf_marcas_digitais(andamento: pd.DataFrame, concluidas: pd.DataFrame, maes: list, atualizado_em: pd.Timestamp, fonte: str) -> bytes:
+    """PDF com uma seção por marca mãe: painel por marca digital + lista de lojas (em andamento e concluídas)."""
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    laranja, escuro, cinza = colors.HexColor(ORANGE), colors.HexColor(DARK), colors.HexColor("#666666")
+    base = getSampleStyleSheet()
+    h1 = ParagraphStyle("h1", parent=base["Heading1"], textColor=escuro, fontSize=18, spaceAfter=4)
+    h2 = ParagraphStyle("h2", parent=base["Heading2"], textColor=laranja, fontSize=13, spaceBefore=10, spaceAfter=4)
+    nota = ParagraphStyle("nota", parent=base["Normal"], textColor=cinza, fontSize=8.5, leading=11)
+    cel = ParagraphStyle("cel", parent=base["Normal"], fontSize=8, leading=10)
+
+    def fnum(v):
+        return "-" if pd.isna(v) else f"{v:,.0f}".replace(",", ".")
+
+    def fdata(v):
+        return "" if pd.isna(v) else pd.Timestamp(v).strftime("%d/%m/%Y")
+
+    def tabela(cab, linhas, larguras):
+        dados = [[Paragraph(f"<b>{escape(c)}</b>", cel) for c in cab]] + [[Paragraph(escape(str(x)), cel) for x in l] for l in linhas]
+        t = Table(dados, colWidths=larguras, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#FDE7D2")),
+            ("LINEBELOW", (0, 0), (-1, 0), 1, laranja),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#FAFAFA")]),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#DDDDDD")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]))
+        return t
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=1.4 * cm, rightMargin=1.4 * cm, topMargin=1.3 * cm, bottomMargin=1.3 * cm,
+                            title="Marcas digitais", author="Grupo Trigo - Pré-Op")
+    largura = landscape(A4)[0] - 2.8 * cm
+    hist = []
+    for n, mae in enumerate(maes):
+        if n:
+            hist.append(PageBreak())
+        a = andamento[andamento["Marca mãe"] == mae]
+        c = concluidas[concluidas["Marca mãe"] == mae]
+        hist += [
+            Paragraph(f"Marcas digitais - {escape(mae)}", h1),
+            Paragraph(f"Posição em {atualizado_em:%d/%m/%Y}. Planilha de origem atualizada todas as quintas-feiras às 18h. "
+                      f"Fonte: {escape(fonte)}.", nota),
+            Paragraph(f"Em andamento ({len(a)})", h2),
+        ]
+        if a.empty:
+            hist.append(Paragraph("Nenhuma unidade em andamento.", cel))
+        else:
+            r = resumo_por_marca(a, "Idade (dias)")
+            hist += [tabela(["Marca digital", "Unidades em andamento", "Mediana da idade (dias)"],
+                            [[x["Marca digital"], x["Quantidade"], fnum(x["Mediana (dias)"])] for _, x in r.iterrows()],
+                            [largura * .5, largura * .25, largura * .25]), Spacer(1, 8)]
+            la = a.sort_values(["Marca digital", "Idade (dias)"], ascending=[True, False])
+            hist.append(tabela(["Marca digital", "Unidade", "Data da solicitação", "Idade (dias)", "Fase"],
+                               [[x["Marca digital"], x["Unidade"], fdata(x["Data da solicitação"]), fnum(x["Idade (dias)"]), x["Fase"]] for _, x in la.iterrows()],
+                               [largura * .17, largura * .36, largura * .13, largura * .1, largura * .24]))
+            hist.append(Paragraph("Idade = data de geração do PDF - data da solicitação.", nota))
+        hist.append(Paragraph(f"Concluídas em {ANO} ({len(c)})", h2))
+        if c.empty:
+            hist.append(Paragraph(f"Nenhuma unidade concluída em {ANO}.", cel))
+        else:
+            r = resumo_por_marca(c, "Tempo (dias)")
+            hist += [tabela(["Marca digital", f"Concluídas em {ANO}", "Mediana do tempo (dias)", "Tempo total (dias)"],
+                            [[x["Marca digital"], x["Quantidade"], fnum(x["Mediana (dias)"]), fnum(x["Total de dias"])] for _, x in r.iterrows()],
+                            [largura * .4, largura * .2, largura * .2, largura * .2]), Spacer(1, 8)]
+            lc = c.sort_values(["Marca digital", "Data de liberação"], ascending=[True, False])
+            hist.append(tabela(["Marca digital", "Unidade", "Início da implantação", "Data de liberação", "Tempo (dias)"],
+                               [[x["Marca digital"], x["Unidade"], fdata(x["Início da implantação"]), fdata(x["Data de liberação"]), fnum(x["Tempo (dias)"])] for _, x in lc.iterrows()],
+                               [largura * .17, largura * .36, largura * .17, largura * .17, largura * .13]))
+            hist.append(Paragraph("Tempo = data de liberação - data de início da implantação (unidades sem data de início não entram na mediana nem no total).", nota))
+
+    def rodape(canvas, d):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 7.5)
+        canvas.setFillColor(cinza)
+        canvas.drawString(1.4 * cm, 0.7 * cm, "Grupo Trigo - Pré-Op | Marcas digitais")
+        canvas.drawRightString(landscape(A4)[0] - 1.4 * cm, 0.7 * cm, f"Página {d.page}")
+        canvas.restoreState()
+
+    doc.build(hist or [Paragraph("Sem dados para exportar.", base["Normal"])], onFirstPage=rodape, onLaterPages=rodape)
+    return buf.getvalue()
+
+
+def zip_pdfs_por_mae(andamento, concluidas, maes, atualizado_em, fonte) -> bytes:
+    import zipfile
+    saida = BytesIO()
+    with zipfile.ZipFile(saida, "w", zipfile.ZIP_DEFLATED) as z:
+        for mae in maes:
+            nome = re.sub(r"[^A-Za-z0-9]+", "_", normalizar_texto(mae)).strip("_").title()
+            z.writestr(f"Marcas_digitais_{nome}_{atualizado_em:%Y%m%d}.pdf",
+                       gerar_pdf_marcas_digitais(andamento, concluidas, [mae], atualizado_em, fonte))
+    return saida.getvalue()
+
+
+
 
 
 # =========================================================
@@ -1581,6 +1682,31 @@ with tab_md:
             md_andamento = md_andamento[md_andamento["Marca digital"].isin(sel_md)]
             md_concl = md_concl[md_concl["Marca digital"].isin(sel_md)]
 
+        # ---------------- EXPORTAÇÃO EM PDF ----------------
+        maes_pdf = [m for m in MD_ORDEM_MAE if m in set(md_andamento["Marca mãe"]) | set(md_concl["Marca mãe"])]
+        with st.expander("📄 Exportar PDF (painel por marca digital + lista de lojas)"):
+            if not maes_pdf:
+                st.info("Não há dados para exportar com os filtros atuais.")
+            else:
+                st.caption("O PDF segue os filtros acima e traz, para cada marca mãe, o painel por marca digital e a lista de lojas "
+                           "(em andamento e concluídas em 2026), com uma marca mãe por página para enviar a cada marca.")
+                esc_pdf = st.multiselect("Marcas mãe no PDF", maes_pdf, default=maes_pdf, key="md_pdf_maes")
+                if esc_pdf:
+                    try:
+                        c_pdf1, c_pdf2 = st.columns(2)
+                        c_pdf1.download_button(
+                            "⬇️ Baixar PDF único (" + ", ".join(esc_pdf) + ")" if len(esc_pdf) <= 2 else f"⬇️ Baixar PDF único ({len(esc_pdf)} marcas mãe)",
+                            data=gerar_pdf_marcas_digitais(md_andamento, md_concl, esc_pdf, agora_md, md_fonte),
+                            file_name=f"Marcas_digitais_{agora_md:%Y%m%d}.pdf", mime="application/pdf", use_container_width=True, key="md_pdf_unico")
+                        c_pdf2.download_button(
+                            f"⬇️ Baixar ZIP com 1 PDF por marca mãe ({len(esc_pdf)})",
+                            data=zip_pdfs_por_mae(md_andamento, md_concl, esc_pdf, agora_md, md_fonte),
+                            file_name=f"Marcas_digitais_por_marca_{agora_md:%Y%m%d}.zip", mime="application/zip", use_container_width=True, key="md_pdf_zip")
+                    except ImportError:
+                        st.error("Para exportar em PDF instale a biblioteca reportlab: pip install reportlab")
+                else:
+                    st.info("Selecione ao menos uma marca mãe.")
+
         sub_and, sub_con = st.tabs([f"Em andamento ({len(md_andamento)})", f"Concluídas em {ANO} ({len(md_concl)})"])
 
         def fmt_dias(v):
@@ -1686,4 +1812,3 @@ st.caption(
     "Prazo planejado = Data Contrato − Passagem de bastão. Tempo real = Data Realizada − Passagem de bastão. "
     "Desvio = Data Realizada − Data Contrato. Idade ativa = Hoje − Data Contrato. Atualização automática a cada 1 hora."
 )
-
