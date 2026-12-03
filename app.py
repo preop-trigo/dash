@@ -1,5 +1,4 @@
-import html
-import re
+
 from pathlib import Path
 from io import BytesIO
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
@@ -1710,16 +1709,20 @@ with tab_agenda:
     # ---------- Exportação completa da agenda (todos os meses) ----------
     with st.expander("📥 Exportar agenda completa (todos os meses) em PDF ou Excel"):
         st.caption("Reúne todas as unidades, de todos os meses, e segue os filtros da barra lateral. "
-                   "Escolha abaixo as marcas e a situação (em andamento e/ou realizados em 2026).")
+                   "Escolha abaixo as marcas, o tipo de projeto e a situação (em andamento e/ou realizados em 2026).")
         base_marcas = opcoes_marca(ag_base, real_f)
-        ex1, ex2 = st.columns(2)
+        ex1, ex2, ex3 = st.columns(3)
         sel_marcas_ag = ex1.multiselect("Marcas", [k for k, _ in base_marcas], default=[], placeholder="Todas as marcas",
                                         format_func=lambda k: dict(base_marcas).get(k, k), key="ag_exp_marcas")
-        sel_sit_ag = ex2.multiselect("Situação", AG_SITUACOES, default=AG_SITUACOES, key="ag_exp_situacao")
+        tipos_exp = [t for t in tipos_ag if t in set(ag_base["Tipo Painel"]) | set(real_f["Tipo Painel"])]
+        sel_tipos_ag = ex2.multiselect("Tipo de projeto", tipos_exp, default=[], placeholder="Todos os tipos", key="ag_exp_tipos")
+        sel_sit_ag = ex3.multiselect("Situação", AG_SITUACOES, default=AG_SITUACOES, key="ag_exp_situacao")
         if not sel_sit_ag:
             st.info("Selecione ao menos uma situação.")
         else:
             exp_df = montar_exportacao_agenda(ag_base, real_f, sel_sit_ag, sel_marcas_ag)
+            if sel_tipos_ag:
+                exp_df = exp_df[exp_df["Tipo"].isin(sel_tipos_ag)].reset_index(drop=True)
             n_and, n_real = int((exp_df["Situação"] == "Em andamento").sum()), int((exp_df["Situação"] == "Realizado").sum())
             st.markdown(f"**{len(exp_df)} unidades na exportação** · {n_and} em andamento · {n_real} realizadas")
             if exp_df.empty:
@@ -2023,5 +2026,6 @@ st.caption(
     "Prazo planejado = Data Contrato − Passagem de bastão. Tempo real = Data Realizada − Passagem de bastão. "
     "Desvio = Data Realizada − Data Contrato. Idade ativa = Hoje − Data Contrato. Atualização automática a cada 1 hora."
 )
+
 
 
